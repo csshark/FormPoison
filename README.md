@@ -8,7 +8,7 @@ Smart form-focused XSS fuzzer built from practical experience with data validati
 
 The primary goal of FormPoison is to maximize XSS attack surface coverage by focusing on user-controlled forms, reflected inputs, frontend behavior and validation weaknesses. The tool stands out for its nearly complete control over fuzzing. You decide where and what to inject each iteration!
 
----
+<img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
 ## Installation
 
@@ -17,6 +17,7 @@ cd FormPoison
 
 pip install -r requirements.txt
 pip install webdriver-manager</code></pre>
+
 ---
 
 ## Quick Start
@@ -43,8 +44,7 @@ https://target.com/contact \
 </code></pre>
 
 **Important**: FormPoison has false-positives reduction, but each app behaves different. Always verify output manually, fuzzer can make mistakes.
-
----
+<img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
 ## Features
 
@@ -61,10 +61,9 @@ https://target.com/contact \
 - Encoding confusion payloads
 - High-speed brute mode
 
----
-
 ## Useful Options
 <div align="center">
+
   
 | Flag | Description |
 |------|-------------|
@@ -84,7 +83,6 @@ Display all available options:
 
 <pre><code>python3 formpoison.py -h</code></pre>
 
----
 
 ## Examples
 
@@ -100,12 +98,9 @@ Custom payloads file:
 
 <pre><code>python3 formpoison.py https://target.com -p payloads.json</code></pre>
 
----
 
 ## Contributing
 
 Contributions are welcome through Issues and Pull Requests.
-
----
 
 **InjOy! 💉**
