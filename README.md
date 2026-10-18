@@ -8,6 +8,8 @@ Smart form-focused XSS fuzzer built from practical experience with data validati
 
 The primary goal of FormPoison is to maximize XSS attack surface coverage by focusing on user-controlled forms, reflected inputs, frontend behavior and validation weaknesses. The tool stands out for its nearly complete control over fuzzing. You decide where and what to inject each iteration!
 
+Project mentioned by <a href="https://www.blackhatethicalhacking.com/tools/formpoison">Black Hat Ethical Hacking</a> in the article.
+
 <img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
 ## Installation
