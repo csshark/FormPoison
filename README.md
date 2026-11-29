@@ -100,7 +100,9 @@ Custom payloads file:
 
 <pre><code>python3 formpoison.py https://target.com -p payloads.json</code></pre>
 
+You want to perform SQL fuzzing instead:
 
+<pre><code>python3 formpoison.py https://target.com -t SQL --verbose</code></pre>
 ## Contributing
 
 Contributions are welcome through Issues and Pull Requests.
