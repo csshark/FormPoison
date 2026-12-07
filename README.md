@@ -12,6 +12,21 @@ Project mentioned by <a href="https://www.blackhatethicalhacking.com/tools/formp
 
 <img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
+## Features
+
+- XSS-focused payload engine
+- Reflection detection and validation
+- DOM sink identification
+- Interactive injection mode
+- Login and authenticated testing
+- CSP bypass
+- WAF bypass
+- Mutation XSS payloads
+- Encoding confusion payloads
+- High-speed brute mode
+- Diff-based detection <sup>New!</sup>
+- SQLi module <sup>New!</sup>
+
 ## Installation
 
 <pre><code>git clone https://github.com/csshark/FormPoison.git
@@ -48,28 +63,12 @@ https://target.com/contact \
 **Important**: FormPoison has false-positives reduction, but each app behaves different. Always verify output manually, fuzzer can make mistakes.
 <img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
-## Features
-
-- XSS-focused payload engine
-- Reflection detection and validation
-- Form reconnaissance (FormAtion)
-- Frontend discovery
-- DOM sink identification
-- Interactive injection mode
-- Login and authenticated testing
-- CSP bypass
-- WAF bypass
-- Mutation XSS payloads
-- Encoding confusion payloads
-- High-speed brute mode
-- Diff-based detection <sup>New!</sup>
 ## Useful Options
 <div align="center">
 
   
 | Flag | Description |
 |------|-------------|
-| --scan | Frontend reconnaissance |
 | --url-param | Target an URL parameter | 
 | --csp-bypass | Generate and use CSP bypass payloads | 
 | -qs | Quick response analysis |
