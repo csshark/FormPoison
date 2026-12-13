@@ -35,7 +35,7 @@ cd FormPoison
 pip install -r requirements.txt
 pip install webdriver-manager</code></pre>
 
----
+<img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
 ## Quick Start
 
@@ -43,22 +43,14 @@ Basic attack (use `--verbose` flag **always**) :
 
 <pre><code>python3 formpoison.py https://target.com --verbose</code></pre>
 
-Frontend deep reconnaissance (requires GoScanner compilation):
-
-<pre><code>python3 formpoison.py https://target.com --scan</code></pre>
-
-Quick reflection discovery:
-
-<pre><code>python3 formpoison.py https://target.com -qs</code></pre>
-
 Target a specific field:
 
-<pre><code>python3 formpoison.py \
-https://target.com/contact \
---fieldname "Message" \
---filter "script,onerror,svg" \
---verbose
+<pre><code>python3 formpoison.py https://target.com/contact --fieldname "Message" --filter "script,onerror,svg" --verbose
 </code></pre>
+
+Use SQL module for fuzzing:
+
+<pre><code>python3 formpoison.py https://target.com/contact --fieldname "Message" -t SQL</code></pre>
 
 **Important**: FormPoison has false-positives reduction, but each app behaves different. Always verify output manually, fuzzer can make mistakes.
 <img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
@@ -71,7 +63,6 @@ https://target.com/contact \
 |------|-------------|
 | --url-param | Target an URL parameter | 
 | --csp-bypass | Generate and use CSP bypass payloads | 
-| -qs | Quick response analysis |
 | --interactive | Manual injection placement (**main feature**) |
 | --fieldname | Target a specific field |
 | --filter | Use payloads matching keyword/phrase |
