@@ -21,7 +21,7 @@ Project mentioned by <a href="https://www.blackhatethicalhacking.com/tools/formp
 - Login and authenticated testing
 - CSP bypass
 - WAF bypass
-- Mutation XSS payloads
+- Headless execution verification <sup>New!</sup>
 - Encoding confusion payloads
 - High-speed brute mode
 - Diff-based detection <sup>New!</sup>
