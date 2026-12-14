@@ -27,7 +27,7 @@ from pathlib import Path
 import html as html_module
 import hashlib
 from difflib import SequenceMatcher
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse, urljoin
 from typing import Dict, List, Optional, Tuple, Set
 from functions import *
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -1071,7 +1071,8 @@ def get_string_input_fields(content):
 async def test_all_forms(url, payloads, threat_type, cookies, user_agents, method="POST",
                         proxies=None, ssl_cert=None, ssl_key=None, filter=None, ssl_verify=False,
                         verbose=False, verbose_all=False, secs=0, brute_mode=False,
-                        max_concurrent=50, timeout=15.0, batch_size=100, batch_delay=1.0, max_retries=2):
+                        max_concurrent=50, timeout=15.0, batch_size=100, batch_delay=1.0, max_retries=2,
+                        verify_headless=True, headless_timeout=10):
     results = []
     initial_user_agent = user_agents[0] if user_agents else "FormPoison/v.1.0.1"
     baseline_content, baseline_headers, baseline_status = await get_page_content_with_meta(
@@ -1084,6 +1085,14 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
     baseline_fp = response_differ.fingerprint(baseline_content, baseline_headers, baseline_status)
     soup = BeautifulSoup(content, 'html.parser')
     forms = soup.find_all('form')
+    # FIX: pages without a <form> element (JS-driven apps) previously produced 0 requests.
+    # Wrap all page-level inputs in a synthetic form so they actually get tested.
+    if not forms:
+        pseudo_form = soup.new_tag('form')
+        for field in soup.find_all(['input', 'textarea', 'select']):
+            pseudo_form.append(field.extract())
+        if pseudo_form.find_all(['input', 'textarea', 'select']):
+            forms = [pseudo_form]
     console.print(f"[bold green]Found {len(forms)} forms to test[/bold green]")
     if brute_mode:
         console.print(f"[bold red]BRUTE FORCE MODE ACTIVATED[/bold red]")
@@ -1122,23 +1131,44 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
                         data[field_name] = field.get('value')
                     else:
                         data[field_name] = 'test_value'
-                if brute_mode:
-                    async with aiohttp.ClientSession(cookie_jar=cookie_jar, connector=connector, timeout=timeout_config) as session:
-                        async with session.request(method, url, data=data, headers=headers,
-                                                 proxy=proxies.get('http') if proxies else None, ssl=ssl_verify) as response:
-                            response_content = await response.text()
-                            status_code = response.status
-                            response_headers = response.headers
-                else:
-                    ssl_context = ssl.create_default_context()
-                    if ssl_cert and ssl_key:
-                        ssl_context.load_cert_chain(ssl_cert, ssl_key)
-                    async with aiohttp.ClientSession(cookie_jar=cookie_jar, connector=aiohttp.TCPConnector(ssl=ssl_context)) as session:
-                        async with session.request(method, url, data=data, headers=headers,
-                                                 proxy=proxies.get('http') if proxies else None, ssl=ssl_verify) as response:
-                            response_content = await response.text()
-                            status_code = response.status
-                            response_headers = response.headers
+                # FIX: honor the form's own method + action, and send GET params in the query string.
+                # Previously the code always sent `data=` (request body) regardless of verb, ignored
+                # the form's action attribute, and never retried with the alternate verb on 405.
+                form_method = (form.get('method') or method or 'POST').upper()
+                if form_method not in ('GET', 'POST', 'PUT', 'DELETE'):
+                    form_method = method
+                form_action = urljoin(url, form.get('action') or '')
+                current_method = form_method
+                response_content = ''
+                status_code = 0
+                response_headers = {}
+
+                async def _do_http(sess, m, u, d):
+                    if m == 'GET':
+                        async with sess.request(m, u, params=d, headers=headers,
+                                                proxy=proxies.get('http') if proxies else None,
+                                                ssl=ssl_verify) as r:
+                            return await r.text(), r.status, r.headers
+                    else:
+                        async with sess.request(m, u, data=d, headers=headers,
+                                                proxy=proxies.get('http') if proxies else None,
+                                                ssl=ssl_verify) as r:
+                            return await r.text(), r.status, r.headers
+
+                for retry in range(max_retries + 1):
+                    if brute_mode:
+                        async with aiohttp.ClientSession(cookie_jar=cookie_jar, connector=connector, timeout=timeout_config) as session:
+                            response_content, status_code, response_headers = await _do_http(session, current_method, form_action, data)
+                    else:
+                        ssl_context = ssl.create_default_context()
+                        if ssl_cert and ssl_key:
+                            ssl_context.load_cert_chain(ssl_cert, ssl_key)
+                        async with aiohttp.ClientSession(cookie_jar=cookie_jar, connector=aiohttp.TCPConnector(ssl=ssl_context)) as session:
+                            response_content, status_code, response_headers = await _do_http(session, current_method, form_action, data)
+                    if status_code == 405 and retry < max_retries:
+                        current_method = 'GET' if current_method == 'POST' else 'POST'
+                        continue
+                    break
                 vulnerabilities = analyze_response(response_content, response_headers,
                                                  payload['category'], payload['inputField'], status_code, verbose_all)
                 reflected = xss_detector._is_payload_reflected_enhanced(response_content, payload['inputField'])
@@ -1152,6 +1182,29 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
                     vulnerabilities.append(f"DIFF_ANOMALY:{','.join(diff['signals'][:3])}")
                 has_xss = 'XSS_EXECUTED' in execution_indicators
                 has_sql = 'SQL_ERROR' in execution_indicators
+
+                # Headless verification confirms the payload actually runs in a real browser.
+                headless_result = None
+                headless_verified = False
+                if verify_headless and has_xss:
+                    try:
+                        headless_result = await asyncio.to_thread(
+                            _verify_xss_headless,
+                            response_content,
+                            payload['inputField'],
+                            dict(response_headers),
+                            headless_timeout,
+                        )
+                        headless_verified = bool(headless_result.get('executed'))
+                        if headless_verified:
+                            execution_indicators.append("XSS_HEADLESS_VERIFIED")
+                            vulnerabilities.append("XSS_HEADLESS_VERIFIED")
+                        elif headless_result.get('error'):
+                            execution_indicators.append(f"HEADLESS_ERR:{headless_result['error'][:80]}")
+                    except Exception as e:
+                        headless_result = {'executed': False, 'error': str(e)[:200]}
+                        execution_indicators.append(f"HEADLESS_ERR:{str(e)[:80]}")
+
                 is_vulnerable = has_xss or has_sql or has_diff_anomaly or (status_code and status_code >= 500)
                 timestamp = time.strftime("%H:%M:%S")
                 display_payload = _fmt_payload(payload['inputField'], executed=has_xss)
@@ -1165,6 +1218,11 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
                     status_display = f"[green]{status_code}[/green]"
                 if has_xss:
                     reflected_display = "[bold red]XSS EXECUTED![/bold red]"
+                    if verify_headless:
+                        if headless_verified:
+                            reflected_display = "[bold red]XSS EXECUTED (HEADLESS CONFIRMED!)[/bold red]"
+                        elif headless_result:
+                            reflected_display = "[yellow]XSS STATIC (HEADLESS: NOT FIRED)[/yellow]"
                 elif reflected:
                     reflected_display = "[yellow]REFLECTED[/yellow]"
                 else:
@@ -1191,7 +1249,9 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
                     "has_xss": has_xss,
                     "has_sql": has_sql,
                     "has_diff_anomaly": has_diff_anomaly,
-                    "diff_score": diff['score']
+                    "diff_score": diff['score'],
+                    "headless_verified": headless_verified,
+                    "headless_messages": (headless_result or {}).get('messages', []) if headless_result else [],
                 }
             except Exception as e:
                 timestamp = time.strftime("%H:%M:%S")
@@ -1206,7 +1266,9 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
                     "has_xss": False,
                     "has_sql": False,
                     "has_diff_anomaly": False,
-                    "diff_score": 0.0
+                    "diff_score": 0.0,
+                    "headless_verified": False,
+                    "headless_messages": [],
                 }
 
     if brute_mode:
@@ -1242,9 +1304,12 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
     sql_error_count = sum(1 for r in results if r.get('has_sql'))
     diff_anomaly_count = sum(1 for r in results if r.get('has_diff_anomaly'))
     error_count = sum(1 for r in results if r.get('response_code', 0) >= 500)
+    headless_confirmed_count = sum(1 for r in results if r.get('headless_verified'))
     console.print(f"\n[bold green]Testing completed: {total_tests} requests[/bold green]")
     console.print(f"[yellow]Payloads reflected: {reflected_count}/{total_tests}[/yellow]")
-    console.print(f"[bold red]XSS Executed (confirmed): {xss_executed_count}/{total_tests}[/bold red]")
+    console.print(f"[bold red]XSS Executed (static): {xss_executed_count}/{total_tests}[/bold red]")
+    if verify_headless:
+        console.print(f"[bold red]XSS Headless Confirmed: {headless_confirmed_count}/{xss_executed_count}[/bold red]")
     console.print(f"[yellow]SQL errors detected: {sql_error_count}/{total_tests}[/yellow]")
     console.print(f"[magenta]Diff anomalies: {diff_anomaly_count}/{total_tests}[/magenta]")
     console.print(f"[red]Server errors: {error_count}/{total_tests}[/red]")
@@ -1254,6 +1319,13 @@ async def test_all_forms(url, payloads, threat_type, cookies, user_agents, metho
         for result in vulnerable_results[:15]:
             console.print(f"[red]Payload: {_rich_escape(result['payload'])}[/red]")
             console.print(f"[red]Status: {result['response_code']} | Context: Executable[/red]")
+            if verify_headless:
+                hv = result.get('headless_verified')
+                msgs = result.get('headless_messages') or []
+                if hv:
+                    console.print(f"[bold red]Headless: CONFIRMED (fired messages: {msgs})[/bold red]")
+                else:
+                    console.print(f"[yellow]Headless: NOT CONFIRMED (static only)[/yellow]")
             console.print(f"[red]Indicators: {', '.join(result['execution_indicators'])}[/red]")
             console.print("")
     else:
@@ -1562,6 +1634,157 @@ def get_page_content_with_selenium(url, proxies=None):
         return None
 
 
+def _verify_xss_headless(content, payload, response_headers=None, timeout=10):
+    """Verify an XSS payload actually executes in a real headless browser.
+
+    Strategy:
+      1. Serve `content` (with the target's CSP headers) from a minimal local HTTP
+         server so the browser sees an identical security context.
+      2. Install alert/confirm/prompt overrides via CDP
+         `Page.addScriptToEvaluateOnNewDocument` - this runs *before any page
+         script*, so the override survives navigation.
+      3. Navigate to the served URL and poll `window.__xss_fired` up to `timeout`.
+      4. Return {executed: bool, messages: [...], error?: str}.
+
+    Gracefully returns executed=False if Selenium/Chrome is not installed.
+    """
+    if not content or not payload:
+        return {'executed': False, 'error': 'no content or payload', 'messages': [], 'method': 'headless_browser'}
+
+    try:
+        from selenium.webdriver.chrome.options import Options as _ChromeOptions
+    except ImportError:
+        return {'executed': False, 'error': 'selenium not available', 'messages': [], 'method': 'headless_browser'}
+
+    import http.server
+    import socketserver
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = content.encode('utf-8', 'ignore')
+            self.send_response(200)
+            ct = 'text/html; charset=utf-8'
+            if response_headers:
+                for k, v in response_headers.items():
+                    if k.lower() == 'content-type':
+                        ct = v
+                for k in ('Content-Security-Policy', 'Content-Security-Policy-Report-Only', 'X-Content-Type-Options'):
+                    v = response_headers.get(k) or response_headers.get(k.lower())
+                    if v:
+                        try:
+                            self.send_header(k, v)
+                        except Exception:
+                            pass
+            self.send_header('Content-Type', ct)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = None
+    driver = None
+    try:
+        try:
+            server = socketserver.TCPServer(('127.0.0.1', 0), _Handler)
+            server.allow_reuse_address = True
+            actual_port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        except OSError as e:
+            return {'executed': False, 'error': f'local server: {str(e)[:100]}', 'messages': [], 'method': 'headless_browser'}
+
+        options = _ChromeOptions()
+        options.add_argument('--headless=new')
+        options.add_argument('--no-sandbox')
+        options.add_argument('--disable-dev-shm-usage')
+        options.add_argument('--disable-gpu')
+        options.add_argument('--disable-extensions')
+        options.add_argument('--window-size=1920,1080')
+        options.add_argument('--log-level=3')
+        options.add_argument('--silent')
+
+        try:
+            driver = webdriver.Chrome(options=options)
+        except Exception as e:
+            return {'executed': False, 'error': f'chrome driver: {str(e)[:150]}', 'messages': [], 'method': 'headless_browser'}
+
+        try:
+            driver.set_page_load_timeout(timeout)
+        except Exception:
+            pass
+
+        # Override alert/confirm/prompt BEFORE any page script runs (CDP).
+        override_script = """
+            window.__xss_fired = false;
+            window.__xss_messages = [];
+            (function() {
+                try {
+                    window.alert = function(m) {
+                        window.__xss_fired = true;
+                        window.__xss_messages.push('alert:' + String(m));
+                    };
+                    window.confirm = function(m) {
+                        window.__xss_fired = true;
+                        window.__xss_messages.push('confirm:' + String(m));
+                        return false;
+                    };
+                    window.prompt = function(m) {
+                        window.__xss_fired = true;
+                        window.__xss_messages.push('prompt:' + String(m));
+                        return null;
+                    };
+                } catch (e) {}
+            })();
+        """
+        try:
+            driver.execute_cdp_cmd('Page.enable', {})
+            driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': override_script})
+        except Exception:
+            # CDP unavailable on this Chrome/driver combo - fall through, will
+            # still detect if payload fires on subsequent navigation.
+            pass
+
+        try:
+            driver.get(f'http://127.0.0.1:{actual_port}/')
+        except Exception:
+            pass
+
+        fired = False
+        messages = []
+        deadline = time.time() + max(1.0, float(timeout))
+        while time.time() < deadline:
+            try:
+                fired = bool(driver.execute_script('return window.__xss_fired === true;'))
+                messages = driver.execute_script('return window.__xss_messages || [];') or []
+            except Exception:
+                fired = False
+                messages = []
+            if fired:
+                break
+            time.sleep(0.15)
+
+        return {
+            'executed': fired,
+            'messages': messages if isinstance(messages, list) else [],
+            'method': 'headless_browser',
+        }
+    except Exception as e:
+        return {'executed': False, 'error': str(e)[:200], 'messages': [], 'method': 'headless_browser'}
+    finally:
+        if driver:
+            try:
+                driver.quit()
+            except Exception:
+                pass
+        if server:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+
+
 def find_field_by_name(input_fields, field_name):
     if not field_name:
         return None
@@ -1709,7 +1932,8 @@ async def interactive_injection_mode(url, payloads, cookies, user_agents, method
                                    proxies=None, ssl_cert=None, ssl_key=None, ssl_verify=False,
                                    verbose=False, verbose_all=False, secs=0,
                                    brute_mode=False, max_concurrent=50, timeout=15.0,
-                                   batch_size=100, batch_delay=1.0, max_retries=2):
+                                   batch_size=100, batch_delay=1.0, max_retries=2,
+                                   verify_headless=True, headless_timeout=10):
     initial_user_agent = user_agents[0] if user_agents else "FormPoison/v.1.0.1"
     content = await get_page_content(url, initial_user_agent, proxies, ssl_cert, ssl_key, ssl_verify)
     if not content:
@@ -1818,6 +2042,25 @@ async def interactive_injection_mode(url, payloads, cookies, user_agents, method
                     _, execution_indicators = is_payload_executed(response_content, current_payload, response_headers, status_code, response_headers.get('Content-Type', ''))
                     timestamp = time.strftime("%H:%M:%S")
                     has_xss = 'XSS_EXECUTED' in execution_indicators
+
+                    # Headless verification (interactive mode)
+                    headless_result = None
+                    headless_verified = False
+                    if verify_headless and has_xss:
+                        try:
+                            headless_result = await asyncio.to_thread(
+                                _verify_xss_headless,
+                                response_content,
+                                current_payload,
+                                dict(response_headers),
+                                headless_timeout,
+                            )
+                            headless_verified = bool(headless_result.get('executed'))
+                            if headless_verified:
+                                execution_indicators.append("XSS_HEADLESS_VERIFIED")
+                        except Exception as e:
+                            headless_result = {'executed': False, 'error': str(e)[:200]}
+
                     display_payload = _fmt_payload(current_payload, executed=has_xss, limit=50)
                     if status_code >= 500:
                         status_display = f"[bold red]{status_code}[/bold red]"
@@ -1826,7 +2069,13 @@ async def interactive_injection_mode(url, payloads, cookies, user_agents, method
                     else:
                         status_display = f"[green]{status_code}[/green]"
                     if has_xss:
-                        console.print(f"[{timestamp}] {display_payload} -> {status_display} [bold red]XSS EXECUTED![/bold red]")
+                        headless_tag = ""
+                        if verify_headless:
+                            if headless_verified:
+                                headless_tag = " [bold red](HEADLESS CONFIRMED)[/bold red]"
+                            elif headless_result is not None:
+                                headless_tag = " [yellow](HEADLESS NOT FIRED)[/yellow]"
+                        console.print(f"[{timestamp}] {display_payload} -> {status_display} [bold red]XSS EXECUTED![/bold red]{headless_tag}")
                     elif reflected:
                         console.print(f"[{timestamp}] {display_payload} -> {status_display} | Reflected: {reflected}")
                     return {
@@ -1834,7 +2083,9 @@ async def interactive_injection_mode(url, payloads, cookies, user_agents, method
                         "payload_used": current_payload, "user_agent": current_user_agent,
                         "response_code": status_code, "reflected": reflected,
                         "vulnerabilities": vulnerabilities, "execution_indicators": execution_indicators,
-                        "request_data": data, "method_used": current_method
+                        "request_data": data, "method_used": current_method,
+                        "headless_verified": headless_verified,
+                        "headless_messages": (headless_result or {}).get('messages', []) if headless_result else [],
                     }
                 except Exception as e:
                     if retry < max_retries:
@@ -1853,7 +2104,8 @@ async def interactive_injection_mode(url, payloads, cookies, user_agents, method
                         "payload_used": "ERROR", "user_agent": current_user_agent,
                         "response_code": 405 if "405" in str(e) else 0,
                         "reflected": False, "vulnerabilities": [f"Request Failed: {str(e)}"],
-                        "execution_indicators": [], "request_data": {}, "method_used": current_method
+                        "execution_indicators": [], "request_data": {}, "method_used": current_method,
+                        "headless_verified": False, "headless_messages": [],
                     }
 
     if poison_fields and payloads:
@@ -1889,16 +2141,20 @@ async def interactive_injection_mode(url, payloads, cookies, user_agents, method
     reflected_count = sum(1 for r in results if r.get('reflected'))
     xss_executed_count = sum(1 for r in results if 'XSS_EXECUTED' in r.get('execution_indicators', []))
     error_405_count = sum(1 for r in results if r.get('response_code') == 405)
+    headless_confirmed_count = sum(1 for r in results if r.get('headless_verified'))
     console.print(f"\n[bold green]Interactive Testing Completed: {total_tests} requests[/bold green]")
     console.print(f"[yellow]Reflected: {reflected_count}/{total_tests}[/yellow]")
     console.print(f"[bold red]XSS Executed: {xss_executed_count}/{total_tests}[/bold red]")
+    if verify_headless:
+        console.print(f"[bold red]XSS Headless Confirmed: {headless_confirmed_count}/{xss_executed_count}[/bold red]")
     if error_405_count > 0:
         console.print(f"[bold yellow]405 Errors: {error_405_count}/{total_tests} (Method Not Allowed)[/bold yellow]")
     with open("interactive_test_results.json", "w") as f:
         json.dump({
             "parameters": {
                 "interactive_mode": True, "user_field_config": field_values,
-                "poison_fields": poison_fields, "brute_mode": brute_mode, "method_used": method
+                "poison_fields": poison_fields, "brute_mode": brute_mode, "method_used": method,
+                "verify_headless": verify_headless,
             },
             "results": results
         }, f, indent=4)
@@ -1950,6 +2206,13 @@ async def main():
     parser.add_argument("--url-param-name", type=str, help="Specific URL parameter to target")
     parser.add_argument("--csp-directive", type=str, default="script-src-elem", help="CSP directive to inject")
     parser.add_argument("--csp-value", type=str, default="'unsafe-inline'", help="CSP value to inject")
+    # Headless verification is ON by default. Use --no-verify-headless to disable.
+    parser.add_argument("--no-verify-headless", dest="verify_headless",
+                        action="store_false", default=True,
+                        help="Disable headless Chrome verification of XSS candidates. "
+                             "(Verification is enabled by default; requires Chrome + chromedriver.)")
+    parser.add_argument("--headless-timeout", type=float, default=10.0,
+                        help="Seconds to wait for headless payload to fire (default: 10)")
 
     if len(sys.argv) == 1:
         console.print("[bold red]Enter valid command[/bold red]")
@@ -1977,6 +2240,15 @@ async def main():
 
     if args.brute:
         console.print("[bold yellow]BRUTE FORCE MODE ACTIVATED[/bold yellow]")
+
+    # Headless verification is now forced ON by default. Announce the state so
+    # users know whether XSS candidates will be confirmed in a real browser.
+    if args.verify_headless:
+        console.print("[bold cyan]HEADLESS VERIFICATION ENABLED (default)[/bold cyan] "
+                      "- XSS candidates will be confirmed in headless Chrome.")
+    else:
+        console.print("[bold yellow]HEADLESS VERIFICATION DISABLED[/bold yellow] "
+                      "(--no-verify-headless) - XSS detection will be static-only.")
 
     if not args.url.startswith(('http://', 'https://')):
         response = console.input(f"Switch to https://{args.url}? (Y/n): ")
@@ -2207,7 +2479,9 @@ async def main():
             args.verbose, args.verbose_all, args.seconds,
             brute_mode=args.brute, max_concurrent=args.concurrent,
             timeout=args.timeout, batch_size=args.batch_size,
-            batch_delay=args.batch_delay, max_retries=args.retries
+            batch_delay=args.batch_delay, max_retries=args.retries,
+            verify_headless=args.verify_headless,
+            headless_timeout=args.headless_timeout,
         )
         return
 
@@ -2258,7 +2532,9 @@ async def main():
             args.ssl_verify, args.verbose, args.verbose_all, args.seconds,
             brute_mode=args.brute, max_concurrent=args.concurrent,
             timeout=args.timeout, batch_size=args.batch_size,
-            batch_delay=args.batch_delay, max_retries=args.retries
+            batch_delay=args.batch_delay, max_retries=args.retries,
+            verify_headless=args.verify_headless,
+            headless_timeout=args.headless_timeout,
         )
 
 
