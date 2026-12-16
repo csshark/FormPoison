@@ -74,7 +74,7 @@ Use SQL module for fuzzing:
 Display all available options:
 
 <pre><code>python3 formpoison.py -h</code></pre>
-
+<img width="3840" height="5" alt="image" src="https://github.com/user-attachments/assets/095747bf-951b-4215-bef7-8ba92d2ec691" />
 
 ## Examples
 
